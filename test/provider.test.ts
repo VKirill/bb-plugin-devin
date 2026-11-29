@@ -42,6 +42,21 @@ describe("Devin provider", () => {
       expect(
         existsSync(devinProvider.experimental_bridgeOptions.acpLaunchSpec.args[0]),
       ).toBe(true);
+      expect(harness.registrations.cli?.name).toBe("devin");
+      expect(harness.registrations.rpcMethods).toEqual(
+        expect.arrayContaining([
+          "hosts",
+          "checkAccounts",
+          "loginBrowser",
+          "startCodeLogin",
+          "completeCodeLogin",
+          "cancelCodeLogin",
+          "importCliAccount",
+          "updateAccount",
+          "removeAccount",
+          "syncAccounts",
+        ]),
+      );
     } finally {
       await harness.dispose();
     }

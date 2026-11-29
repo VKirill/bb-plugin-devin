@@ -1,3 +1,4 @@
+import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
 import {
   createBridgeIo,
   experimental_defineProviderBridge,
@@ -7,6 +8,12 @@ import {
   type ServiceTier,
 } from "@get-bb/plugin-sdk/provider-bridge";
 import { experimental_acpProviderBridge } from "@get-bb/plugin-sdk/provider-bridge/acp";
+import { hostContract } from "./contract";
+import {
+  createDevinAccountPool,
+  type DevinAccountPool,
+  type PoolRequestContext,
+} from "./lib/account-pool";
 import {
   discoverDevinModelOption,
   type DevinAcpLaunchSpec,
@@ -34,6 +41,7 @@ interface DevinBridgeDeps {
     cwd: string,
   ) => Promise<DevinModelDiscovery | null>;
   localizeLaunchSpec?: <T extends DevinAcpLaunchSpec>(spec: T) => T;
+  pool?: Pick<DevinAccountPool, "resolveLaunchSpec">;
   /** Runs `run` with the inner bridge's stdout lines passed through `rewrite` (null drops a line). */
   captureOutput?: (rewrite: (line: string) => string | null, run: () => void) => void;
 }
@@ -95,6 +103,9 @@ interface JsonRpcRequestMessage {
   method?: string;
   params?: {
     cwd?: string;
+    threadId?: string;
+    providerThreadId?: string;
+    sourceProviderThreadId?: string;
     providerOptions?: Record<string, unknown>;
     options?: {
       model?: string;
@@ -117,7 +128,7 @@ function decodeLaunchSpec(
 }
 
 export function createDevinProviderBridge(deps: DevinBridgeDeps) {
-  const { inner, io, discover } = deps;
+  const { inner, io, discover, pool } = deps;
   const localize = deps.localizeLaunchSpec;
   const capture = deps.captureOutput ?? captureStdout;
   let skillRoots: SkillRootWire[] | null = null;
@@ -155,16 +166,30 @@ export function createDevinProviderBridge(deps: DevinBridgeDeps) {
     });
   }
 
-  // Rewrite server-built launch specs to this host's paths before anything
-  // (discovery, the inner ACP bridge, health checks) spawns them.
+  // Rewrite server-built launch specs to this host's paths and assign an
+  // account from the local Devin account pool before anything spawns them.
   function localizeRequest(
     request: JsonRpcRequestMessage,
     line: string,
   ): { request: JsonRpcRequestMessage; line: string } {
-    if (!localize || !request.params) {
+    if ((!localize && !pool) || !request.params) {
       return { request, line };
     }
     const params = request.params;
+    const poolContext: PoolRequestContext = {
+      method: request.method,
+      threadId:
+        typeof params.threadId === "string" ? params.threadId : undefined,
+      providerThreadId:
+        typeof params.providerThreadId === "string"
+          ? params.providerThreadId
+          : undefined,
+      sourceProviderThreadId:
+        typeof params.sourceProviderThreadId === "string"
+          ? params.sourceProviderThreadId
+          : undefined,
+    };
+    let resolvedAccountEnv: Record<string, string> | null = null;
     let changed = false;
     const rewrite = (
       providerOptions: Record<string, unknown> | undefined,
@@ -173,12 +198,30 @@ export function createDevinProviderBridge(deps: DevinBridgeDeps) {
       if (!providerOptions || !spec) {
         return providerOptions;
       }
-      const localized = localize(spec);
-      if (localized === spec) {
+      const localized = localize ? localize(spec) : spec;
+      let nextSpec = localized;
+      if (pool) {
+        if (resolvedAccountEnv === null) {
+          const pooled = pool.resolveLaunchSpec(localized, poolContext);
+          resolvedAccountEnv = pooled.env;
+          nextSpec = pooled;
+        } else {
+          nextSpec = {
+            ...localized,
+            env: { ...localized.env, ...resolvedAccountEnv },
+          };
+        }
+      }
+      if (
+        nextSpec === spec ||
+        (nextSpec.command === spec.command &&
+          JSON.stringify(nextSpec.args) === JSON.stringify(spec.args) &&
+          JSON.stringify(nextSpec.env) === JSON.stringify(spec.env))
+      ) {
         return providerOptions;
       }
       changed = true;
-      return { ...providerOptions, acpLaunchSpec: localized };
+      return { ...providerOptions, acpLaunchSpec: nextSpec };
     };
     const providerOptions = rewrite(params.providerOptions);
     const optionsProviderOptions = rewrite(params.options?.providerOptions);
@@ -355,9 +398,70 @@ export function createDevinProviderBridge(deps: DevinBridgeDeps) {
   });
 }
 
+const defaultAccountPool = createDevinAccountPool();
+
 export const experimental_providerBridge = createDevinProviderBridge({
   inner: experimental_acpProviderBridge,
   io: createBridgeIo(),
   discover: discoverDevinModelOption,
   localizeLaunchSpec: (spec) => localizeDevinLaunchSpec(spec, hostLaunchSpecDeps),
+  pool: defaultAccountPool,
+});
+
+export default experimental_defineHostEntry({
+  contract: hostContract,
+  handlers: {
+    status: () => defaultAccountPool.getStatus(),
+    checkAccounts: ({ id }) => defaultAccountPool.checkAccounts(id),
+    loginBrowser: ({ id, label }) =>
+      defaultAccountPool.loginBrowser({ id, label }),
+    startCodeLogin: ({ id, label }, context) =>
+      defaultAccountPool.startCodeLogin({
+        id,
+        label,
+        retainWorker: () => {
+          const lease = context.experimental_retainWorker?.();
+          return () => lease?.dispose();
+        },
+      }),
+    completeCodeLogin: ({ sessionId, code }) =>
+      defaultAccountPool.completeCodeLogin({ sessionId, code }),
+    cancelCodeLogin: ({ sessionId }) =>
+      defaultAccountPool.cancelCodeLogin({ sessionId }),
+    importCliAccount: ({ label }) =>
+      defaultAccountPool.importCliAccount({ label }),
+    updateAccount: ({ id, enabled, label, makeNext }) =>
+      defaultAccountPool.updateAccount({ id, enabled, label, makeNext }),
+    removeAccount: ({ id }) => defaultAccountPool.removeAccount(id),
+    exportAccount: async ({ id }) => defaultAccountPool.exportAccount(id),
+    importAccount: ({
+      id,
+      label,
+      enabled,
+      credentialsToml,
+      configJson,
+      email,
+      userName,
+      userId,
+      plan,
+      teamId,
+      orgId,
+    }) =>
+      defaultAccountPool.importAccount({
+        id,
+        label,
+        enabled,
+        credentialsToml,
+        configJson,
+        email,
+        userName,
+        userId,
+        plan,
+        teamId,
+        orgId,
+      }),
+  },
+  dispose: async () => {
+    defaultAccountPool.dispose();
+  },
 });

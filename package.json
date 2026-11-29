@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-devin",
-  "version": "0.2.15",
+  "version": "0.2.16",
   "type": "module",
   "engines": {
     "bb": ">=0.42",
@@ -8,12 +8,13 @@
   },
   "bb": {
     "name": "Devin",
-    "description": "Use the local Devin CLI as a BB provider through ACP.",
+    "description": "Use the local Devin CLI as a BB provider through ACP with multi-account pooling.",
     "branding": {
       "icon": "./icons/devin.svg"
     },
     "server": "./server.ts",
-    "host": "./host.ts"
+    "host": "./host.ts",
+    "app": "./app.tsx"
   },
   "scripts": {
     "test": "vitest run",

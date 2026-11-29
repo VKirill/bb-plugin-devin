@@ -7,14 +7,45 @@ streaming events, tools, and model discovery.
 ## Requirements
 
 Install the Devin CLI on every host that should offer the provider, then
-authenticate it:
+authenticate one or more Devin accounts:
 
 ```sh
-devin auth login
+bb devin login --link
 ```
 
-The plugin does not store or forward Devin credentials; the CLI owns local
-authentication.
+Or open **Settings → Plugins → Devin** in BB to add, verify, pause, or sync
+multiple Devin accounts across your connected BB hosts.
+
+## Multi-account pooling
+
+You can sign into two or more Devin subscriptions on the same BB host. Each
+account is stored in its own isolated XDG directory under `~/.devin-pool/`
+(`BB_DEVIN_POOL_DIR` overrides the path):
+
+- When a **new BB thread** starts on Devin, the host bridge assigns the next
+  active signed-in account in round-robin order (`Thread 1 → Account 1`,
+  `Thread 2 → Account 2`, `Thread 3 → Account 1`, …).
+- All turns, resumes (`thread/resume`), and forks (`thread/fork`) in an opened
+  thread stay pinned to that thread's assigned account so session history is
+  preserved.
+- Existing `~/.local/share/devin/credentials.toml` CLI logins are automatically
+  imported as the first account in the pool on first run.
+
+### CLI commands
+
+```sh
+bb devin list                          # List pooled accounts and rotation order
+bb devin login --link --label "Sub 2"  # Get a sign-in link (open in incognito for a 2nd account)
+bb devin code <VERIFICATION_CODE>      # Complete the link sign-in
+bb devin login --label "Sub 2"         # Open browser OAuth directly on the host
+bb devin import-cli --label "Primary"  # Import current ~/.local/share/devin/credentials.toml
+bb devin check [account-id]            # Re-verify account status via `devin auth status`
+bb devin next <account-id>             # Make an account next in the round-robin queue
+bb devin disable <account-id>          # Pause an account in rotation
+bb devin enable <account-id>           # Resume an account in rotation
+bb devin remove <account-id>           # Remove an account from the pool
+bb devin sync                          # Copy signed-in accounts to all connected BB hosts
+```
 
 ## Remote hosts
 
