@@ -126,10 +126,20 @@ export function sharedSessionsDir(poolDir: string): string {
 }
 
 const QUOTA_ERROR_PATTERN =
-  /usage quota has been exhausted|quota exhausted|rate limited|rate limit|monthly usage limit|monthly acu limit reached|organization usage limit reached|usage frozen by an administrator|resource_exhausted|too many requests|\b429\b/i;
+  /usage quota has been exhausted|quota exhausted|rate limited|rate limit|usage limit|acu limit|usage paused|usage frozen|resource_exhausted|too many requests|\b429\b/i;
 
-const LONG_QUOTA_ERROR_PATTERN =
-  /monthly usage limit|monthly acu limit|organization usage limit|reset next month|usage frozen/i;
+const DEFAULT_ROLLING_QUOTA_COOLDOWN_MS = 15 * 60 * 1000;
+
+function parseDurationFromErrorText(text: string): number | null {
+  const minMatch = text.match(/\b(\d+)\s*(?:m|min|mins|minute|minutes)\b/i);
+  const secMatch = text.match(/\b(\d+)\s*(?:s|sec|secs|second|seconds)\b/i);
+  const hourMatch = text.match(/\b(\d+)\s*(?:h|hr|hrs|hour|hours)\b/i);
+  let totalSec = 0;
+  if (hourMatch?.[1]) totalSec += Number(hourMatch[1]) * 3600;
+  if (minMatch?.[1]) totalSec += Number(minMatch[1]) * 60;
+  if (secMatch?.[1]) totalSec += Number(secMatch[1]);
+  return totalSec > 0 ? totalSec * 1000 : null;
+}
 
 export function isDevinQuotaError(errorLike: unknown): boolean {
   if (!errorLike) return false;
@@ -172,16 +182,17 @@ export function computeQuotaCooldownUntil(
       Number.isFinite(retryAfter) &&
       retryAfter > 0
     ) {
-      return new Date(nowMs + Math.max(60, retryAfter) * 1000).toISOString();
+      return new Date(nowMs + Math.max(30, retryAfter) * 1000).toISOString();
     }
   }
   const text =
     typeof errorLike === "string"
       ? errorLike
-      : JSON.stringify(errorLike ?? "");
-  const durationMs = LONG_QUOTA_ERROR_PATTERN.test(text)
-    ? 24 * 60 * 60 * 1000
-    : 60 * 60 * 1000;
+      : typeof (errorLike as { message?: unknown })?.message === "string"
+        ? String((errorLike as { message: string }).message)
+        : JSON.stringify(errorLike ?? "");
+  const parsedDurationMs = parseDurationFromErrorText(text);
+  const durationMs = parsedDurationMs ?? DEFAULT_ROLLING_QUOTA_COOLDOWN_MS;
   return new Date(nowMs + durationMs).toISOString();
 }
 
