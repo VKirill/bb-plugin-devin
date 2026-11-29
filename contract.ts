@@ -14,6 +14,8 @@ export const devinAccountSchema = z.object({
   orgId: z.string().nullable(),
   lastUsedAt: z.string().nullable(),
   lastCheckedAt: z.string().nullable(),
+  quotaExhaustedUntil: z.string().nullable(),
+  quotaError: z.string().nullable(),
   assignedThreads: z.number().int().nonnegative(),
   isNextInRotation: z.boolean(),
 });
@@ -123,6 +125,7 @@ export const hostContract = defineRpcContract({
         enabled: z.boolean().optional(),
         label: z.string().optional(),
         makeNext: z.boolean().optional(),
+        clearQuota: z.boolean().optional(),
       })
       .strict(),
     output: hostStatusSchema,
@@ -237,6 +240,7 @@ export const rpcContract = defineRpcContract({
         enabled: z.boolean().optional(),
         label: z.string().optional(),
         makeNext: z.boolean().optional(),
+        clearQuota: z.boolean().optional(),
       })
       .strict(),
     output: z.object({ hosts: z.array(hostEntrySchema) }),

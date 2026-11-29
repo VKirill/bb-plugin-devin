@@ -35,6 +35,8 @@ export interface StoredDevinAccount {
   orgId: string | null;
   lastUsedAt: string | null;
   lastCheckedAt: string | null;
+  quotaExhaustedUntil: string | null;
+  quotaError: string | null;
 }
 
 export interface StoredDevinPoolState {
@@ -117,6 +119,79 @@ export function accountConfigPath(poolDir: string, accountId: string): string {
     "devin",
     "config.json",
   );
+}
+
+export function sharedSessionsDir(poolDir: string): string {
+  return path.join(poolDir, "sessions");
+}
+
+const QUOTA_ERROR_PATTERN =
+  /usage quota has been exhausted|quota exhausted|rate limited|rate limit|monthly usage limit|monthly acu limit reached|organization usage limit reached|usage frozen by an administrator|resource_exhausted|too many requests|\b429\b/i;
+
+const LONG_QUOTA_ERROR_PATTERN =
+  /monthly usage limit|monthly acu limit|organization usage limit|reset next month|usage frozen/i;
+
+export function isDevinQuotaError(errorLike: unknown): boolean {
+  if (!errorLike) return false;
+  if (typeof errorLike === "string") {
+    return QUOTA_ERROR_PATTERN.test(errorLike);
+  }
+  if (typeof errorLike === "object") {
+    const err = errorLike as {
+      code?: unknown;
+      message?: unknown;
+      data?: Record<string, unknown>;
+    };
+    if (err.code === -32011) return true;
+    const kind = err.data?.["cognition.ai/errorKind"];
+    if (
+      kind === "resource_exhausted" ||
+      kind === "quota_exhausted" ||
+      kind === "rate_limited"
+    ) {
+      return true;
+    }
+    const text = `${typeof err.message === "string" ? err.message : ""} ${JSON.stringify(err.data ?? {})}`;
+    return QUOTA_ERROR_PATTERN.test(text);
+  }
+  return false;
+}
+
+export function computeQuotaCooldownUntil(
+  errorLike: unknown,
+  nowMs: number = Date.now(),
+): string {
+  if (errorLike && typeof errorLike === "object") {
+    const err = errorLike as {
+      message?: unknown;
+      data?: Record<string, unknown>;
+    };
+    const retryAfter = err.data?.["cognition.ai/retryAfterSeconds"];
+    if (
+      typeof retryAfter === "number" &&
+      Number.isFinite(retryAfter) &&
+      retryAfter > 0
+    ) {
+      return new Date(nowMs + Math.max(60, retryAfter) * 1000).toISOString();
+    }
+  }
+  const text =
+    typeof errorLike === "string"
+      ? errorLike
+      : JSON.stringify(errorLike ?? "");
+  const durationMs = LONG_QUOTA_ERROR_PATTERN.test(text)
+    ? 24 * 60 * 60 * 1000
+    : 60 * 60 * 1000;
+  return new Date(nowMs + durationMs).toISOString();
+}
+
+export function isAccountQuotaExhausted(
+  account: Pick<StoredDevinAccount, "quotaExhaustedUntil">,
+  nowMs: number = Date.now(),
+): boolean {
+  if (!account.quotaExhaustedUntil) return false;
+  const untilMs = Date.parse(account.quotaExhaustedUntil);
+  return Number.isFinite(untilMs) && untilMs > nowMs;
 }
 
 export function findDevinCommand(homeDir: string = os.homedir()): string | null {
@@ -245,8 +320,21 @@ export function prepareAccountDirs(
   const configDir = accountConfigDir(poolDir, accountId);
   const devinDataDir = path.join(dataDir, "devin");
   const devinConfigDir = path.join(configDir, "devin");
+  const sharedSessions = sharedSessionsDir(poolDir);
   mkdirSync(path.join(devinDataDir, "cli"), { recursive: true });
   mkdirSync(devinConfigDir, { recursive: true });
+  mkdirSync(sharedSessions, { recursive: true });
+
+  // Migrate an existing per-account sessions.db into the shared pool sessions directory if not present yet.
+  const slotSessionsDb = path.join(devinDataDir, "cli", "sessions.db");
+  const poolSessionsDb = path.join(sharedSessions, "sessions.db");
+  if (existsSync(slotSessionsDb) && !existsSync(poolSessionsDb)) {
+    try {
+      copyFileSync(slotSessionsDb, poolSessionsDb);
+    } catch {
+      // Best-effort migration of initial sessions.db
+    }
+  }
 
   const defaultDataRoot = path.join(homeDir, ".local", "share");
   const defaultConfigRoot = path.join(homeDir, ".config");
@@ -351,6 +439,9 @@ export function applyAccountToLaunchSpec<T extends DevinAcpLaunchSpec>(
       ...spec.env,
       XDG_DATA_HOME: accountDataDir(poolDir, accountId),
       XDG_CONFIG_HOME: accountConfigDir(poolDir, accountId),
+      DEVIN_SESSIONS_DIR: sharedSessionsDir(poolDir),
+      BB_DEVIN_POOL_DIR: poolDir,
+      BB_DEVIN_ACCOUNT_ID: accountId,
     },
   };
 }
@@ -599,6 +690,12 @@ export function createDevinAccountPool(options: DevinAccountPoolOptions = {}) {
                 typeof a.lastUsedAt === "string" ? a.lastUsedAt : null,
               lastCheckedAt:
                 typeof a.lastCheckedAt === "string" ? a.lastCheckedAt : null,
+              quotaExhaustedUntil:
+                typeof a.quotaExhaustedUntil === "string"
+                  ? a.quotaExhaustedUntil
+                  : null,
+              quotaError:
+                typeof a.quotaError === "string" ? a.quotaError : null,
             }))
           : [],
         threadAccounts:
@@ -692,6 +789,8 @@ export function createDevinAccountPool(options: DevinAccountPoolOptions = {}) {
         orgId,
         lastUsedAt: null,
         lastCheckedAt: null,
+        quotaExhaustedUntil: null,
+        quotaError: null,
       };
       state.accounts.push(target);
     } else {
@@ -717,15 +816,22 @@ export function createDevinAccountPool(options: DevinAccountPoolOptions = {}) {
     return { state, accountId: target.id };
   }
 
+  function currentNowMs(): number {
+    const parsed = Date.parse(now());
+    return Number.isFinite(parsed) ? parsed : Date.now();
+  }
+
   function loadState(): StoredDevinPoolState {
     const state = readStateFromDisk();
+    let dirty = false;
     if (!state.initialized) {
       state.initialized = true;
       if (state.accounts.length === 0) {
         importDefaultCliIntoState(state);
       }
-      writeStateToDisk(state);
+      dirty = true;
     }
+    const nowMs = currentNowMs();
     for (const account of state.accounts) {
       prepareAccountDirs(poolDir, account.id, homeDir);
       if (
@@ -733,7 +839,19 @@ export function createDevinAccountPool(options: DevinAccountPoolOptions = {}) {
         !hasAccountCredentials(poolDir, account.id)
       ) {
         account.status = "signed_out";
+        dirty = true;
       }
+      if (
+        account.quotaExhaustedUntil &&
+        !isAccountQuotaExhausted(account, nowMs)
+      ) {
+        account.quotaExhaustedUntil = null;
+        account.quotaError = null;
+        dirty = true;
+      }
+    }
+    if (dirty) {
+      writeStateToDisk(state);
     }
     return state;
   }
@@ -741,12 +859,25 @@ export function createDevinAccountPool(options: DevinAccountPoolOptions = {}) {
   function eligibleAccounts(
     state: StoredDevinPoolState,
   ): StoredDevinAccount[] {
-    return state.accounts.filter(
+    const active = state.accounts.filter(
       (account) =>
         account.enabled &&
         account.status !== "signed_out" &&
         hasAccountCredentials(poolDir, account.id),
     );
+    const nowMs = currentNowMs();
+    const healthy = active.filter(
+      (account) => !isAccountQuotaExhausted(account, nowMs),
+    );
+    if (healthy.length > 0) {
+      return healthy;
+    }
+    // If every active account is currently marked quota-exhausted, try the earliest-resetting one.
+    return [...active].sort((a, b) => {
+      const aMs = a.quotaExhaustedUntil ? Date.parse(a.quotaExhaustedUntil) : 0;
+      const bMs = b.quotaExhaustedUntil ? Date.parse(b.quotaExhaustedUntil) : 0;
+      return aMs - bMs;
+    });
   }
 
   function nextEligibleAccountId(
@@ -801,10 +932,9 @@ export function createDevinAccountPool(options: DevinAccountPoolOptions = {}) {
         (sourceProviderThreadId
           ? state.sessionAccounts[sourceProviderThreadId]
           : undefined);
+      // Only keep the mapped account if it is still eligible (not quota-exhausted while a healthy account exists).
       const mappedAcc = mappedId
-        ? state.accounts.find(
-            (a) => a.id === mappedId && hasAccountCredentials(poolDir, a.id),
-          )
+        ? eligible.find((a) => a.id === mappedId)
         : undefined;
       if (mappedAcc) {
         mappedAcc.lastUsedAt = now();
@@ -834,10 +964,10 @@ export function createDevinAccountPool(options: DevinAccountPoolOptions = {}) {
         (providerThreadId
           ? state.sessionAccounts[providerThreadId]
           : undefined);
+      // If the thread's assigned account hit its quota limit and another account is healthy,
+      // switch the thread to the healthy account so `turn/start` rebuilds the ACP session on the healthy account.
       const mappedAcc = mappedId
-        ? state.accounts.find(
-            (a) => a.id === mappedId && hasAccountCredentials(poolDir, a.id),
-          )
+        ? eligible.find((a) => a.id === mappedId)
         : undefined;
       if (mappedAcc) {
         let dirty = false;
@@ -855,10 +985,64 @@ export function createDevinAccountPool(options: DevinAccountPoolOptions = {}) {
         if (dirty) writeStateToDisk(state);
         return applyAccountToLaunchSpec(spec, poolDir, mappedAcc.id);
       }
+      const index = state.cursor % eligible.length;
+      const chosen = eligible[index]!;
+      state.cursor = (index + 1) % eligible.length;
+      chosen.lastUsedAt = now();
+      if (threadId) state.threadAccounts[threadId] = chosen.id;
+      if (providerThreadId) {
+        state.sessionAccounts[providerThreadId] = chosen.id;
+      }
+      writeStateToDisk(state);
+      return applyAccountToLaunchSpec(spec, poolDir, chosen.id);
     }
 
     const fallback = eligible[state.cursor % eligible.length]!;
     return applyAccountToLaunchSpec(spec, poolDir, fallback.id);
+  }
+
+  function markAccountQuotaExhausted(opts: {
+    accountId: string;
+    errorLike: unknown;
+    cooldownUntil?: string;
+    threadId?: string;
+    sessionId?: string;
+  }): StoredDevinAccount | null {
+    const state = loadState();
+    const account = state.accounts.find((a) => a.id === opts.accountId);
+    const nowMs = currentNowMs();
+    if (account) {
+      account.quotaExhaustedUntil =
+        opts.cooldownUntil ?? computeQuotaCooldownUntil(opts.errorLike, nowMs);
+      account.quotaError =
+        typeof opts.errorLike === "string"
+          ? opts.errorLike
+          : typeof (opts.errorLike as { message?: unknown })?.message ===
+              "string"
+            ? String((opts.errorLike as { message: string }).message)
+            : "Quota exhausted";
+    }
+    const eligible = eligibleAccounts(state).filter(
+      (a) => a.id !== opts.accountId,
+    );
+    const replacement = eligible[0] ?? null;
+    if (replacement) {
+      if (opts.threadId) {
+        state.threadAccounts[opts.threadId] = replacement.id;
+      }
+      if (opts.sessionId) {
+        state.sessionAccounts[opts.sessionId] = replacement.id;
+        for (const [tId, accId] of Object.entries(state.threadAccounts)) {
+          if (accId === opts.accountId) {
+            state.threadAccounts[tId] = replacement.id;
+          }
+        }
+      }
+      replacement.lastUsedAt = now();
+    }
+    state.cursor = 0;
+    writeStateToDisk(state);
+    return replacement;
   }
 
   function buildAccountViews(state: StoredDevinPoolState): DevinAccountView[] {
@@ -1029,6 +1213,8 @@ export function createDevinAccountPool(options: DevinAccountPoolOptions = {}) {
       orgId: null,
       lastUsedAt: null,
       lastCheckedAt: null,
+      quotaExhaustedUntil: null,
+      quotaError: null,
     };
     state.accounts.push(account);
     prepareAccountDirs(poolDir, account.id, homeDir);
@@ -1316,6 +1502,7 @@ export function createDevinAccountPool(options: DevinAccountPoolOptions = {}) {
     enabled?: boolean;
     label?: string;
     makeNext?: boolean;
+    clearQuota?: boolean;
   }): Promise<HostStatus> {
     const state = loadState();
     const account = state.accounts.find((a) => a.id === opts.id);
@@ -1324,11 +1511,21 @@ export function createDevinAccountPool(options: DevinAccountPoolOptions = {}) {
     }
     if (typeof opts.enabled === "boolean") {
       account.enabled = opts.enabled;
+      if (opts.enabled) {
+        account.quotaExhaustedUntil = null;
+        account.quotaError = null;
+      }
+    }
+    if (opts.clearQuota) {
+      account.quotaExhaustedUntil = null;
+      account.quotaError = null;
     }
     if (typeof opts.label === "string" && opts.label.trim()) {
       account.label = opts.label.trim();
     }
     if (opts.makeNext) {
+      account.quotaExhaustedUntil = null;
+      account.quotaError = null;
       const eligible = eligibleAccounts(state);
       const idx = eligible.findIndex((a) => a.id === account.id);
       if (idx >= 0) {
@@ -1426,6 +1623,8 @@ export function createDevinAccountPool(options: DevinAccountPoolOptions = {}) {
           orgId: payload.orgId,
           lastUsedAt: null,
           lastCheckedAt: now(),
+          quotaExhaustedUntil: null,
+          quotaError: null,
         };
         state.accounts.push(account);
       } else {
@@ -1472,6 +1671,7 @@ export function createDevinAccountPool(options: DevinAccountPoolOptions = {}) {
     poolDir,
     loadState,
     resolveLaunchSpec,
+    markAccountQuotaExhausted,
     getStatus,
     checkAccounts,
     loginBrowser,

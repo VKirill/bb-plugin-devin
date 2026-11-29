@@ -1,6 +1,9 @@
+import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   createBridgeIo,
@@ -332,5 +335,222 @@ describe("createDevinAccountPool", () => {
       accountDataDir(poolDir, "second"),
       accountDataDir(poolDir, "first"),
     ]);
+  });
+
+  it("excludes a quota-exhausted account from new threads and switches pinned threads to the healthy account", async () => {
+    const homeDir = makeTempDir("devin-home-");
+    const poolDir = makeTempDir("devin-pool-");
+    const pool = createDevinAccountPool({
+      poolDir,
+      homeDir,
+      findDevinBinary: () => null,
+    });
+    for (const id of ["sub-1", "sub-2"]) {
+      await pool.importAccount({
+        id,
+        label: id,
+        enabled: true,
+        credentialsToml: `windsurf_api_key = "key-${id}"\n`,
+        configJson: null,
+        email: `${id}@example.com`,
+        userName: null,
+        userId: null,
+        plan: "Devin Pro",
+        teamId: null,
+        orgId: null,
+      });
+    }
+
+    // Start thr_1 on sub-1
+    const first = pool.resolveLaunchSpec(BASE_SPEC, {
+      method: "thread/start",
+      threadId: "thr_1",
+    });
+    expect(first.env.BB_DEVIN_ACCOUNT_ID).toBe("sub-1");
+
+    // sub-1 hits its quota limit
+    const replacement = pool.markAccountQuotaExhausted({
+      accountId: "sub-1",
+      errorLike: {
+        code: -32011,
+        message: "Quota exhausted.",
+        data: { "cognition.ai/errorKind": "resource_exhausted" },
+      },
+      threadId: "thr_1",
+      sessionId: "sess-1",
+    });
+    expect(replacement?.id).toBe("sub-2");
+
+    // Next turn on thr_1 now switches to sub-2
+    const turnOnThr1 = pool.resolveLaunchSpec(BASE_SPEC, {
+      method: "turn/start",
+      threadId: "thr_1",
+      providerThreadId: "sess-1",
+    });
+    expect(turnOnThr1.env.BB_DEVIN_ACCOUNT_ID).toBe("sub-2");
+
+    // All new threads go exclusively to sub-2 while sub-1 is on quota cooldown
+    for (const tid of ["thr_2", "thr_3", "thr_4"]) {
+      const spec = pool.resolveLaunchSpec(BASE_SPEC, {
+        method: "thread/start",
+        threadId: tid,
+      });
+      expect(spec.env.BB_DEVIN_ACCOUNT_ID).toBe("sub-2");
+    }
+
+    // Manual clearQuota restores sub-1 into rotation
+    await pool.updateAccount({ id: "sub-1", clearQuota: true });
+    const state = pool.loadState();
+    expect(
+      state.accounts.find((a) => a.id === "sub-1")?.quotaExhaustedUntil,
+    ).toBeNull();
+  });
+
+  it("transparently fails over in acp-stdio-shim when session/prompt hits a quota error", async () => {
+    const homeDir = makeTempDir("devin-home-");
+    const poolDir = makeTempDir("devin-pool-");
+    const pool = createDevinAccountPool({
+      poolDir,
+      homeDir,
+      findDevinBinary: () => null,
+    });
+    for (const id of ["sub-1", "sub-2"]) {
+      await pool.importAccount({
+        id,
+        label: id,
+        enabled: true,
+        credentialsToml: `windsurf_api_key = "key-${id}"\n`,
+        configJson: null,
+        email: `${id}@example.com`,
+        userName: null,
+        userId: null,
+        plan: "Devin Pro",
+        teamId: null,
+        orgId: null,
+      });
+    }
+
+    // Fake ACP agent that returns a -32011 Quota exhausted error when running under sub-1,
+    // and succeeds when running under sub-2.
+    const fakeAgentPath = path.join(poolDir, "fake-quota-agent.mjs");
+    writeFileSync(
+      fakeAgentPath,
+      `
+import { createInterface } from "node:readline";
+const accountId = process.env.BB_DEVIN_ACCOUNT_ID || "";
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\\n");
+  } else if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "shared-sess-1" } }) + "\\n");
+  } else if (msg.method === "session/load") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: msg.params.sessionId } }) + "\\n");
+  } else if (msg.method === "session/prompt") {
+    if (accountId === "sub-1") {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: {
+          code: -32011,
+          message: "Quota exhausted.",
+          data: { "cognition.ai/errorKind": "resource_exhausted", "cognition.ai/retryable": true },
+        },
+      }) + "\\n");
+    } else {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { stopReason: "end_turn", servedByAccount: accountId, sessionId: msg.params.sessionId },
+      }) + "\\n");
+    }
+  }
+});
+`,
+    );
+
+    const shimPath = fileURLToPath(
+      new URL("../lib/acp-stdio-shim.mjs", import.meta.url),
+    );
+    const launchSpec = pool.resolveLaunchSpec(BASE_SPEC, {
+      method: "thread/start",
+      threadId: "thr_failover",
+    });
+    expect(launchSpec.env.BB_DEVIN_ACCOUNT_ID).toBe("sub-1");
+
+    const child = spawn(
+      process.execPath,
+      [shimPath, process.execPath, fakeAgentPath],
+      {
+        stdio: ["pipe", "pipe", "inherit"],
+        env: { ...process.env, ...launchSpec.env },
+      },
+    );
+
+    const rl = createInterface({ input: child.stdout });
+    const responses = new Map<number, Record<string, unknown>>();
+    const waiters = new Map<number, (msg: Record<string, unknown>) => void>();
+    rl.on("line", (line) => {
+      try {
+        const parsed = JSON.parse(line) as { id?: number } & Record<
+          string,
+          unknown
+        >;
+        if (typeof parsed.id === "number") {
+          responses.set(parsed.id, parsed);
+          waiters.get(parsed.id)?.(parsed);
+        }
+      } catch {
+        // ignore non-json
+      }
+    });
+
+    const rpc = (id: number, method: string, params: unknown) =>
+      new Promise<Record<string, unknown>>((resolve) => {
+        if (responses.has(id)) {
+          resolve(responses.get(id)!);
+          return;
+        }
+        waiters.set(id, resolve);
+        child.stdin.write(
+          `${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`,
+        );
+      });
+
+    try {
+      await rpc(1, "initialize", {
+        protocolVersion: 1,
+        clientInfo: { name: "bb", version: "1.0.0" },
+        clientCapabilities: {},
+      });
+      const sess = await rpc(2, "session/new", {
+        cwd: "/repo",
+        mcpServers: [],
+      });
+      expect((sess.result as { sessionId: string }).sessionId).toBe(
+        "shared-sess-1",
+      );
+
+      // Prompt starts on sub-1, gets -32011 Quota exhausted, and transparently fails over to sub-2!
+      const promptRes = await rpc(3, "session/prompt", {
+        sessionId: "shared-sess-1",
+        prompt: [{ type: "text", text: "Hello" }],
+      });
+      expect(promptRes.error).toBeUndefined();
+      expect(promptRes.result).toEqual({
+        stopReason: "end_turn",
+        servedByAccount: "sub-2",
+        sessionId: "shared-sess-1",
+      });
+
+      const updatedState = pool.loadState();
+      const sub1 = updatedState.accounts.find((a) => a.id === "sub-1");
+      expect(sub1?.quotaExhaustedUntil).toBeTruthy();
+      expect(sub1?.quotaError).toBe("Quota exhausted.");
+      expect(updatedState.threadAccounts["thr_failover"]).toBe("sub-2");
+      expect(updatedState.sessionAccounts["shared-sess-1"]).toBe("sub-2");
+    } finally {
+      child.kill();
+    }
   });
 });

@@ -430,8 +430,14 @@ export default experimental_defineHostEntry({
       defaultAccountPool.cancelCodeLogin({ sessionId }),
     importCliAccount: ({ label }) =>
       defaultAccountPool.importCliAccount({ label }),
-    updateAccount: ({ id, enabled, label, makeNext }) =>
-      defaultAccountPool.updateAccount({ id, enabled, label, makeNext }),
+    updateAccount: ({ id, enabled, label, makeNext, clearQuota }) =>
+      defaultAccountPool.updateAccount({
+        id,
+        enabled,
+        label,
+        makeNext,
+        clearQuota,
+      }),
     removeAccount: ({ id }) => defaultAccountPool.removeAccount(id),
     exportAccount: async ({ id }) => defaultAccountPool.exportAccount(id),
     importAccount: ({

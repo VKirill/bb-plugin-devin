@@ -15,6 +15,7 @@ function AccountRowCard({
   busy,
   onMakeNext,
   onToggleEnabled,
+  onClearQuota,
   onCheck,
   onReloginLink,
   onReloginBrowser,
@@ -24,12 +25,17 @@ function AccountRowCard({
   busy: boolean;
   onMakeNext: (id: string) => void;
   onToggleEnabled: (id: string, enabled: boolean) => void;
+  onClearQuota: (id: string) => void;
   onCheck: (id: string) => void;
   onReloginLink: (id: string) => void;
   onReloginBrowser: (id: string) => void;
   onRemove: (id: string) => void;
 }) {
   const isSignedIn = account.status === "signed_in";
+  const hasQuotaCooldown = Boolean(
+    account.quotaExhaustedUntil &&
+      Date.parse(account.quotaExhaustedUntil) > Date.now(),
+  );
   const identityParts = [
     account.email,
     account.userName,
@@ -56,6 +62,11 @@ function AccountRowCard({
               На паузе
             </span>
           ) : null}
+          {hasQuotaCooldown ? (
+            <span className="rounded bg-destructive/15 px-2 py-0.5 text-xs font-medium text-destructive">
+              Лимит до {formatTimestamp(account.quotaExhaustedUntil)}
+            </span>
+          ) : null}
           {account.isNextInRotation ? (
             <span className="rounded bg-blue-500/15 px-2 py-0.5 text-xs font-medium text-blue-600 dark:text-blue-400">
               Следующий чат
@@ -74,7 +85,23 @@ function AccountRowCard({
         </div>
       ) : null}
 
+      {hasQuotaCooldown && account.quotaError ? (
+        <div className="text-xs text-destructive">
+          Временно исключён из очереди из-за лимита: {account.quotaError}
+        </div>
+      ) : null}
+
       <div className="flex flex-wrap gap-1.5 pt-1">
+        {hasQuotaCooldown ? (
+          <button
+            type="button"
+            className="rounded border px-2 py-1 text-xs hover:bg-muted"
+            disabled={busy}
+            onClick={() => onClearQuota(account.id)}
+          >
+            Сбросить лимит
+          </button>
+        ) : null}
         {!account.isNextInRotation && account.enabled && isSignedIn ? (
           <button
             type="button"
@@ -157,7 +184,12 @@ function HostPoolCard({
   onImportCli: (hostId: string, label?: string) => void;
   onUpdateAccount: (
     hostId: string,
-    opts: { id: string; enabled?: boolean; makeNext?: boolean },
+    opts: {
+      id: string;
+      enabled?: boolean;
+      makeNext?: boolean;
+      clearQuota?: boolean;
+    },
   ) => void;
   onRemoveAccount: (hostId: string, id: string) => void;
   onSyncAccounts: (hostId: string) => void;
@@ -319,6 +351,9 @@ function HostPoolCard({
               }
               onToggleEnabled={(id, enabled) =>
                 onUpdateAccount(host.hostId, { id, enabled })
+              }
+              onClearQuota={(id) =>
+                onUpdateAccount(host.hostId, { id, clearQuota: true })
               }
               onCheck={(id) => onCheckOne(host.hostId, id)}
               onReloginLink={(id) => onStartCodeLogin(host.hostId, { id })}

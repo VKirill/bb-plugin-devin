@@ -164,6 +164,9 @@ function formatHostStatusText(entries: HostEntry[]): string {
         const flags = [
           acc.status,
           acc.enabled ? "enabled" : "paused",
+          ...(acc.quotaExhaustedUntil
+            ? [`QUOTA LIMIT until ${acc.quotaExhaustedUntil}`]
+            : []),
           ...(acc.isNextInRotation ? ["NEXT"] : []),
         ].join(", ");
         const identity = [acc.email, acc.userName, acc.plan]
@@ -411,7 +414,7 @@ export default function plugin(bb: BbPluginApi) {
         synced,
       };
     },
-    async updateAccount({ hostId, id, enabled, label, makeNext }) {
+    async updateAccount({ hostId, id, enabled, label, makeNext, clearQuota }) {
       const status = await host.call(
         "updateAccount",
         {
@@ -419,6 +422,7 @@ export default function plugin(bb: BbPluginApi) {
           ...(typeof enabled === "boolean" ? { enabled } : {}),
           ...(label ? { label } : {}),
           ...(typeof makeNext === "boolean" ? { makeNext } : {}),
+          ...(typeof clearQuota === "boolean" ? { clearQuota } : {}),
         },
         { hostId },
       );
@@ -646,7 +650,12 @@ export default function plugin(bb: BbPluginApi) {
           };
         }
 
-        if (sub === "enable" || sub === "disable" || sub === "next") {
+        if (
+          sub === "enable" ||
+          sub === "disable" ||
+          sub === "next" ||
+          sub === "clear-limit"
+        ) {
           const id = positionals[1];
           if (!id) {
             return {
@@ -658,9 +667,10 @@ export default function plugin(bb: BbPluginApi) {
             "updateAccount",
             {
               id,
-              ...(sub === "enable" ? { enabled: true } : {}),
+              ...(sub === "enable" ? { enabled: true, clearQuota: true } : {}),
               ...(sub === "disable" ? { enabled: false } : {}),
-              ...(sub === "next" ? { makeNext: true } : {}),
+              ...(sub === "next" ? { makeNext: true, clearQuota: true } : {}),
+              ...(sub === "clear-limit" ? { clearQuota: true } : {}),
             },
             { hostId },
           );
